@@ -16,6 +16,7 @@ package test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -518,5 +519,85 @@ func TestPushConsumerErrHandlerStopNoDeadlock(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("Timed out waiting for ConsumeContext.Closed() after Stop() in ErrHandler")
 		}
+	})
+}
+
+func TestPushConsumerFlowControlStalled(t *testing.T) {
+	// If a flow control request is missed, e.g. because it was sent to an
+	// earlier subscriber that went away, the server stops delivering and
+	// puts the request's reply subject in the "Nats-Consumer-Stalled" header
+	// of idle heartbeats. The consumer must reply to it to get messages again.
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 20*time.Second)
+		s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		const numMsgs = 64
+		payload := make([]byte, 64*1024)
+		for range numMsgs {
+			if _, err := js.PublishAsync("FOO", payload); err != nil {
+				t.Fatalf("Unexpected error during publish: %v", err)
+			}
+		}
+		select {
+		case <-js.PublishAsyncComplete():
+		case <-time.After(5 * time.Second):
+			t.Fatal("Did not receive completion signal")
+		}
+
+		deliverSubject := nats.NewInbox()
+		fcMissed := make(chan struct{})
+		var once sync.Once
+		sub, err := nc.Subscribe(deliverSubject, func(msg *nats.Msg) {
+			if len(msg.Data) == 0 && msg.Header.Get("Status") == "100" && msg.Reply != "" {
+				once.Do(func() { close(fcMissed) })
+			}
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		c, err := s.CreatePushConsumer(ctx, jetstream.ConsumerConfig{
+			DeliverSubject: deliverSubject,
+			AckPolicy:      jetstream.AckNonePolicy,
+			FlowControl:    true,
+			IdleHeartbeat:  200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		select {
+		case <-fcMissed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Timed out waiting for a flow control request")
+		}
+		if err := sub.Unsubscribe(); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		received := make(chan struct{}, numMsgs)
+		cc, err := c.Consume(func(msg jetstream.Msg) {
+			received <- struct{}{}
+		})
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		defer cc.Stop()
+
+		select {
+		case <-received:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Timed out waiting for messages after a missed flow control request")
+		}
+		checkFor(t, 3*time.Second, 50*time.Millisecond, func() error {
+			info, err := c.Info(ctx)
+			if err != nil {
+				return err
+			}
+			if info.Delivered.Stream != numMsgs {
+				return fmt.Errorf("expected all %d messages to be delivered; got %d", numMsgs, info.Delivered.Stream)
+			}
+			return nil
+		})
 	})
 }
